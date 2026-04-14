@@ -9,6 +9,22 @@ const wpp = require('./whatsapp');
 const app = express();
 const PORT = 3005;
 
+// ─── SERVER LOG CAPTURE (for debug panel) ─────────────────────────────────────
+const serverLogs = [];
+const MAX_LOGS = 200;
+const origLog = console.log;
+const origError = console.error;
+const origWarn = console.warn;
+function captureLine(level, args) {
+  const ts = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const text = args.map(a => typeof a === 'object' ? JSON.stringify(a).substring(0, 500) : String(a)).join(' ');
+  serverLogs.push({ ts, level, text });
+  if (serverLogs.length > MAX_LOGS) serverLogs.shift();
+}
+console.log = (...args) => { captureLine('log', args); origLog.apply(console, args); };
+console.error = (...args) => { captureLine('error', args); origError.apply(console, args); };
+console.warn = (...args) => { captureLine('warn', args); origWarn.apply(console, args); };
+
 // In-memory QR storage (instanceId → base64)
 const qrCodes = {};
 
@@ -29,6 +45,41 @@ const dbFind = (store, query, sort = {}) => new Promise((res, rej) => {
 const dbFindOne = (store, query) => new Promise((res, rej) => store.findOne(query, (err, doc) => err ? rej(err) : res(doc)));
 const dbInsert = (store, doc) => new Promise((res, rej) => store.insert(doc, (err, d) => err ? rej(err) : res(d)));
 const dbUpdate = (store, query, update, opts = {}) => new Promise((res, rej) => store.update(query, update, opts, (err, n) => err ? rej(err) : res(n)));
+
+// HTML escape helper — prevents message content from breaking the template
+function esc(str) {
+  if (!str) return '';
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/`/g,'&#96;').replace(/\\/g,'&#92;');
+}
+
+// Render message content — handles media references
+function renderMsgContent(content) {
+  if (!content) return '';
+  // Filter out base64 data that was accidentally stored as message content
+  if (content.length > 200 && /^[A-Za-z0-9+\/=\s]+$/.test(content.substring(0, 100))) {
+    return '<em style="color:#64748b">[Mídia não disponível]</em>';
+  }
+  if (content.startsWith('/9j/') || content.startsWith('data:image')) {
+    return '<em style="color:#64748b">[Mídia não disponível]</em>';
+  }
+  if (content.startsWith('__AUDIO__')) {
+    const file = content.replace('__AUDIO__', '');
+    return `<audio controls style="max-width:240px;height:36px"><source src="/media/${esc(file)}" type="audio/ogg">Áudio</audio>`;
+  }
+  if (content.startsWith('__IMAGE__')) {
+    const file = content.replace('__IMAGE__', '');
+    return `<img src="/media/${esc(file)}" style="max-width:240px;border-radius:8px;cursor:pointer" onclick="window.open('/media/${esc(file)}','_blank')" alt="Imagem"/>`;
+  }
+  if (content.startsWith('__VIDEO__')) {
+    const file = content.replace('__VIDEO__', '');
+    return `<video controls style="max-width:280px;border-radius:8px"><source src="/media/${esc(file)}" type="video/mp4">Vídeo</video>`;
+  }
+  if (content.startsWith('__FILE__')) {
+    const file = content.replace('__FILE__', '');
+    return `<a href="/media/${esc(file)}" target="_blank" style="color:#25d366">📎 Baixar arquivo</a>`;
+  }
+  return esc(content);
+}
 
 // Seed demo data
 async function seedDemoConversations(instanceId) {
@@ -51,6 +102,9 @@ async function seedDemoConversations(instanceId) {
 // ─── MIDDLEWARE ─────────────────────────────────────────────────────────────
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// Serve media files (audio, images, etc.)
+app.use('/media', express.static(wpp.MEDIA_DIR));
 app.use(session({
   secret: 'zapdesk-secret-2024',
   resave: false,
@@ -427,12 +481,8 @@ app.post('/instances/delete/:id', requireAuth, async (req, res) => {
   const instId = req.params.id;
   const inst = await dbFindOne(db.instances, { _id: instId, userId: req.session.userId });
   if (inst) {
-    wpp.disconnectSession(instId);
-    
-    // Cleanup FS stored sessions for this instance (if any)
-    const fs = require('fs');
-    const sessionPath = path.join(__dirname, 'sessions', instId);
-    if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
+    // Full disconnect + clear saved tokens (keepSession=false)
+    await wpp.disconnectSession(instId, false);
     
     // Remove DB records
     await new Promise(r => db.instances.remove({ _id: instId }, {}, () => r()));
@@ -535,6 +585,66 @@ app.get('/api/qr-status/:id', requireAuth, async (req, res) => {
   });
 });
 
+// Force reload messages from WhatsApp for an instance
+app.post('/api/reload-chats/:id', requireAuth, async (req, res) => {
+  const inst = await dbFindOne(db.instances, { _id: req.params.id, userId: req.session.userId });
+  if (!inst || inst.status !== 'connected') return res.status(400).json({ error: 'not connected' });
+  const session = wpp.getSession(inst._id);
+  if (!session) return res.status(400).json({ error: 'no active session' });
+  
+  const convs = await dbFind(db.conversations, { instanceId: inst._id });
+  for (const c of convs) {
+    await new Promise(r => db.messages.remove({ convId: c._id }, { multi: true }, () => r()));
+  }
+  await new Promise(r => db.conversations.remove({ instanceId: inst._id }, { multi: true }, () => r()));
+  
+  console.log(`[ZapDesk] Force reloading chats for instance ${inst._id}...`);
+  wpp.loadChats(inst._id, session);
+  res.json({ success: true, message: 'Reloading chats in background...' });
+});
+
+// Get profile picture for a contact
+app.get('/api/profile-pic/:instanceId/:phone', requireAuth, async (req, res) => {
+  try {
+    const phone = req.params.phone;
+    // Skip invalid phones: LIDs (>13 digits), status, groups (with -), empty, zero
+    if (!phone || phone === '0' || phone === 'status' || phone.includes('-') || (phone.length > 13 && /^\d+$/.test(phone))) {
+      return res.json({ url: null });
+    }
+    const session = wpp.getSession(req.params.instanceId);
+    if (!session) {
+      return res.json({ url: null });
+    }
+    console.log(`[ProfilePic] Fetching pic for ${phone}@c.us...`);
+    const pic = await wpp.getProfilePic(session, phone + '@c.us');
+    console.log(`[ProfilePic] Result for ${phone}: ${pic ? 'GOT URL' : 'null'}`);
+    res.json({ url: pic });
+  } catch (e) {
+    console.error(`[ProfilePic] Error for ${req.params.phone}: ${e.message}`);
+    res.json({ url: null });
+  }
+});
+
+// Get detailed contact info
+app.get('/api/contact-info/:instanceId/:phone', requireAuth, async (req, res) => {
+  try {
+    const session = wpp.getSession(req.params.instanceId);
+    if (!session) return res.json({});
+    const info = await wpp.getContactInfo(session, req.params.phone + '@c.us');
+    info.phone = req.params.phone;
+    res.json(info);
+  } catch { res.json({}); }
+});
+
+// Poll for new messages in a conversation
+app.get('/api/messages/:convId', requireAuth, async (req, res) => {
+  const { after } = req.query;
+  const query = { convId: req.params.convId };
+  if (after) query.createdAt = { $gt: after };
+  const msgs = await dbFind(db.messages, query, { createdAt: 1 });
+  res.json(msgs);
+});
+
 // Kept for demo mode (in case WPPConnect isn't running)
 app.post('/instances/connect/:id', requireAuth, async (req, res) => {
   const phone = '+55 11 9' + Math.floor(1000 + Math.random() * 9000) + '-' + Math.floor(1000 + Math.random() * 9000);
@@ -562,32 +672,68 @@ app.get('/conversations', requireAuth, async (req, res) => {
   res.send(layout('Atendimentos', `
 <style>
 .chat-app{display:grid;grid-template-columns:220px 300px 1fr;height:100vh;overflow:hidden}
+.chat-app.panel-open{grid-template-columns:220px 300px 1fr 320px}
+.contact-panel{background:#13131f;border-left:1px solid #1e1e2e;height:100vh;overflow-y:auto;display:none;flex-direction:column;animation:slideIn .25s ease}
+.chat-app.panel-open .contact-panel{display:flex}
+@keyframes slideIn{from{transform:translateX(40px);opacity:0}to{transform:translateX(0);opacity:1}}
+.cp-header{padding:16px 20px;border-bottom:1px solid #1e1e2e;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+.cp-close{background:none;border:none;color:#64748b;cursor:pointer;font-size:20px;padding:4px 8px;border-radius:8px;transition:all .2s}
+.cp-close:hover{background:#1e1e2e;color:#e2e8f0}
+.cp-avatar-area{display:flex;flex-direction:column;align-items:center;padding:30px 20px 20px}
+.cp-avatar{width:120px;height:120px;border-radius:50%;background:linear-gradient(135deg,#25d366,#128c7e);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:42px;color:#fff;margin-bottom:14px;background-size:cover;background-position:center;box-shadow:0 4px 20px rgba(37,211,102,.2)}
+.cp-name{font-size:18px;font-weight:700;color:#e2e8f0;margin-bottom:4px;text-align:center}
+.cp-status{font-size:12px;color:#64748b;text-align:center}
+.cp-section{padding:16px 20px;border-top:1px solid #1e1e2e}
+.cp-label{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.5px;font-weight:600;margin-bottom:8px}
+.cp-value{font-size:14px;color:#e2e8f0;line-height:1.5}
+.cp-about{font-size:13px;color:#94a3b8;line-height:1.6;font-style:italic}
+.cp-badge{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:20px;font-size:11px;font-weight:600;margin-top:6px}
+.cp-badge.business{background:rgba(37,211,102,.1);color:#25d366}
+.av.clickable{cursor:pointer;transition:all .2s;position:relative}
+.av.clickable:hover{transform:scale(1.1);box-shadow:0 2px 12px rgba(37,211,102,.3)}
+#debugToggle{position:fixed;bottom:16px;right:16px;z-index:9999;width:44px;height:44px;border-radius:50%;background:#1e1e2e;border:1px solid #2d2d3d;color:#64748b;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .2s;box-shadow:0 2px 12px rgba(0,0,0,.4)}
+#debugToggle:hover{background:#25d366;color:#fff;border-color:#25d366}
+#debugPanel{position:fixed;bottom:70px;right:16px;z-index:9999;width:520px;max-height:400px;background:#0f0f13;border:1px solid #2d2d3d;border-radius:12px;display:none;flex-direction:column;box-shadow:0 8px 32px rgba(0,0,0,.6);font-family:'Courier New',monospace}
+#debugPanel.open{display:flex}
+#debugPanel .dp-hd{padding:10px 14px;border-bottom:1px solid #1e1e2e;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+#debugPanel .dp-hd span{font-size:12px;font-weight:700;color:#25d366}
+#debugPanel .dp-hd button{background:none;border:none;color:#64748b;cursor:pointer;font-size:11px;padding:4px 8px;border-radius:4px}
+#debugPanel .dp-hd button:hover{background:#1e1e2e;color:#e2e8f0}
+#debugPanel .dp-body{flex:1;overflow-y:auto;padding:8px 12px;min-height:0;font-size:11px;line-height:1.6}
+.dlog{padding:2px 0;border-bottom:1px solid rgba(30,30,46,.5)}
+.dlog .dts{color:#64748b;margin-right:6px}
+.dlog.error{color:#ef4444}
+.dlog.warn{color:#f59e0b}
+.dlog.log{color:#94a3b8}
 .sb{background:#13131f;border-right:1px solid #1e1e2e;display:flex;flex-direction:column;padding:20px 10px}
 .sb-logo{font-size:18px;font-weight:800;background:linear-gradient(135deg,#25d366,#128c7e);-webkit-background-clip:text;-webkit-text-fill-color:transparent;padding:6px 12px;margin-bottom:14px}
 .nav a{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;color:#64748b;font-size:13px;font-weight:500;text-decoration:none;transition:all .2s}
 .nav a:hover,.nav a.on{background:#1e1e2e;color:#e2e8f0}
 .nav a.on{color:#25d366}
-.cl{border-right:1px solid #1e1e2e;display:flex;flex-direction:column;overflow:hidden}
+.cl{border-right:1px solid #1e1e2e;display:flex;flex-direction:column;overflow:hidden;min-height:0;height:100vh}
 .cl-hd{padding:18px 16px;border-bottom:1px solid #1e1e2e}
 .cl-items{flex:1;overflow-y:auto}
 .ci{display:block;padding:14px 16px;border-bottom:1px solid #13131f;text-decoration:none;color:inherit;transition:background .2s}
 .ci:hover{background:#1e1e2e}
 .ci.on{background:#1e1e2e;border-left:3px solid #25d366}
 .av{width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,#25d366,#128c7e);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff;flex-shrink:0}
-.chat{display:flex;flex-direction:column;background:#0f0f13}
-.chat-hd{padding:14px 20px;border-bottom:1px solid #1e1e2e;background:#13131f;display:flex;align-items:center;gap:12px}
-.msgs{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:8px}
-.msg{max-width:65%;padding:11px 14px;border-radius:16px;font-size:14px;line-height:1.5}
+.chat{display:flex;flex-direction:column;background:#0f0f13;overflow:hidden;min-height:0;height:100vh}
+.chat-hd{padding:14px 20px;border-bottom:1px solid #1e1e2e;background:#13131f;display:flex;align-items:center;gap:12px;flex-shrink:0}
+.msgs{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:8px;min-height:0}
+.msg{max-width:65%;padding:11px 14px;border-radius:16px;font-size:14px;line-height:1.5;word-break:break-word;overflow-wrap:break-word}
 .mc{background:#1e1e2e;border-radius:4px 16px 16px 16px;align-self:flex-start}
 .ma{background:linear-gradient(135deg,#25d366,#128c7e);color:#fff;border-radius:16px 4px 16px 16px;align-self:flex-end}
 .msg-t{font-size:10px;opacity:.55;margin-top:3px}
-.inp-area{padding:16px 20px;border-top:1px solid #1e1e2e;background:#13131f}
+.inp-area{padding:16px 20px;border-top:1px solid #1e1e2e;background:#13131f;flex-shrink:0}
 .inp-row{display:flex;gap:10px;align-items:flex-end}
 .inp{flex:1;background:#1e1e2e;border:1px solid #2d2d3d;border-radius:12px;padding:11px 14px;color:#e2e8f0;font-size:14px;font-family:'Inter',sans-serif;resize:none;min-height:44px;max-height:120px}
 .inp:focus{outline:none;border-color:#25d366}
 .send{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,#25d366,#128c7e);border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .2s}
 .send:hover{transform:scale(1.05)}
 .inst-sel{background:#1e1e2e;border:1px solid #2d2d3d;border-radius:8px;padding:7px 10px;color:#e2e8f0;font-size:12px;width:100%}
+audio{filter:invert(1) hue-rotate(180deg);border-radius:20px}
+.msg img{display:block;margin-bottom:4px}
+.msg video{display:block;margin-bottom:4px}
 ::-webkit-scrollbar{width:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#2d2d3d;border-radius:2px}
 </style>
 <div class="chat-app">
@@ -614,19 +760,20 @@ app.get('/conversations', requireAuth, async (req, res) => {
       <select class="inst-sel" onchange="window.location.href='/conversations?instance='+this.value">
         ${instances.map(i => `<option value="${i._id}" ${i._id===activeInst._id?'selected':''}>${i.name}</option>`).join('')}
       </select>
+      <button onclick="reloadChats()" id="reloadBtn" style="margin-top:8px;width:100%;padding:7px;background:rgba(37,211,102,.1);border:1px solid rgba(37,211,102,.2);border-radius:8px;color:#25d366;font-size:12px;font-weight:600;cursor:pointer">🔄 Recarregar conversas</button>
     </div>
     <div class="cl-items">
       ${convs.map(c => `
       <a href="/conversations?instance=${activeInst._id}&conv=${c._id}" class="ci ${activeConv&&activeConv._id===c._id?'on':''}">
         <div style="display:flex;gap:10px;align-items:center">
-          <div class="av">${(c.contactName||c.contactPhone)[0].toUpperCase()}</div>
+          <div class="av" data-phone="${esc(c.contactPhone)}" id="av-${esc(c.contactPhone)}">${(c.contactName||c.contactPhone)[0].toUpperCase()}</div>
           <div style="flex:1;min-width:0">
             <div style="display:flex;justify-content:space-between;margin-bottom:2px">
               <span style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${c.contactName||c.contactPhone}</span>
               <span style="font-size:11px;color:#64748b;flex-shrink:0;margin-left:6px">${ago(c.lastMessageTime)}</span>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center">
-              <span style="font-size:12px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:160px">${c.lastMessage||''}</span>
+              <span style="font-size:12px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:160px">${esc(c.lastMessage||'')}</span>
               ${c.unread>0?`<span style="background:#25d366;color:#000;font-size:10px;font-weight:700;padding:1px 6px;border-radius:10px;flex-shrink:0">${c.unread}</span>`:''}
             </div>
           </div>
@@ -638,8 +785,8 @@ app.get('/conversations', requireAuth, async (req, res) => {
   <div class="chat">
     ${activeConv ? `
     <div class="chat-hd">
-      <div class="av" style="width:36px;height:36px;font-size:13px">${(activeConv.contactName||activeConv.contactPhone)[0].toUpperCase()}</div>
-      <div style="flex:1">
+      <div class="av clickable" style="width:36px;height:36px;font-size:13px" id="chat-avatar" onclick="toggleContactPanel()" title="Ver detalhes do contato">${(activeConv.contactName||activeConv.contactPhone)[0].toUpperCase()}</div>
+      <div style="flex:1;cursor:pointer" onclick="toggleContactPanel()">
         <div style="font-size:15px;font-weight:700">${activeConv.contactName||activeConv.contactPhone}</div>
         <div style="font-size:12px;color:#64748b">${activeConv.contactPhone}</div>
       </div>
@@ -648,7 +795,7 @@ app.get('/conversations', requireAuth, async (req, res) => {
     <div class="msgs" id="msgs">
       ${msgs.map(m => `
       <div style="display:flex;flex-direction:column;align-items:${m.sender==='agent'?'flex-end':'flex-start'}">
-        <div class="msg ${m.sender==='agent'?'ma':'mc'}">${m.content}<div class="msg-t">${t(m.createdAt)}</div></div>
+        <div class="msg ${m.sender==='agent'?'ma':'mc'}">${renderMsgContent(m.content)}<div class="msg-t">${t(m.createdAt)}</div></div>
       </div>`).join('')}
     </div>
     <div class="inp-area">
@@ -668,11 +815,88 @@ app.get('/conversations', requireAuth, async (req, res) => {
     </div>
     `}
   </div>
+
+  ${activeConv ? `
+  <div class="contact-panel" id="contactPanel">
+    <div class="cp-header">
+      <span style="font-size:14px;font-weight:700;color:#e2e8f0">Dados do contato</span>
+      <button class="cp-close" onclick="toggleContactPanel()">&times;</button>
+    </div>
+    <div class="cp-avatar-area">
+      <div class="cp-avatar" id="cp-avatar">${(activeConv.contactName||activeConv.contactPhone)[0].toUpperCase()}</div>
+      <div class="cp-name" id="cp-name">${activeConv.contactName||activeConv.contactPhone}</div>
+      <div class="cp-status" id="cp-status">Carregando...</div>
+    </div>
+    <div class="cp-section">
+      <div class="cp-label">Telefone</div>
+      <div class="cp-value">+${activeConv.contactPhone}</div>
+    </div>
+    <div class="cp-section" id="cp-about-section" style="display:none">
+      <div class="cp-label">Recado</div>
+      <div class="cp-about" id="cp-about"></div>
+    </div>
+    <div class="cp-section" id="cp-business-section" style="display:none">
+      <div class="cp-label">Tipo</div>
+      <div id="cp-business-badges"></div>
+    </div>
+    <div class="cp-section">
+      <div class="cp-label">Ações</div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+        <button onclick="window.open('https://wa.me/${activeConv.contactPhone}','_blank')" style="background:#1e1e2e;border:1px solid #2d2d3d;border-radius:10px;padding:10px 14px;color:#e2e8f0;font-size:13px;cursor:pointer;text-align:left;transition:all .2s;display:flex;align-items:center;gap:8px">
+          <span style="font-size:16px">📱</span> Abrir no WhatsApp
+        </button>
+        <button onclick="navigator.clipboard.writeText('${activeConv.contactPhone}');this.textContent='✓ Copiado!';setTimeout(()=>this.innerHTML='<span style=font-size:16px>📋</span> Copiar telefone',1500)" style="background:#1e1e2e;border:1px solid #2d2d3d;border-radius:10px;padding:10px 14px;color:#e2e8f0;font-size:13px;cursor:pointer;text-align:left;transition:all .2s;display:flex;align-items:center;gap:8px">
+          <span style="font-size:16px">📋</span> Copiar telefone
+        </button>
+      </div>
+    </div>
+  </div>
+  ` : ''}
+</div>
+
+<button id="debugToggle" title="Terminal / Logs">🖥</button>
+<div id="debugPanel">
+  <div class="dp-hd">
+    <span>🖥 Terminal Logs</span>
+    <div>
+      <button onclick="clearLogsPanel()">🗑 Limpar</button>
+      <button id="copyLogsBtn" onclick="copyLogs()">📋 Copiar</button>
+    </div>
+  </div>
+  <div class="dp-body" id="debugBody"></div>
 </div>
 
 <script>
 const msgs = document.getElementById('msgs');
 if(msgs) msgs.scrollTop = msgs.scrollHeight;
+
+// Client-side HTML escape + media rendering
+function escHtml(s) {
+  if (!s) return '';
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+function renderContent(c) {
+  if (!c) return '';
+  if (c.length > 200 && /^[A-Za-z0-9+\\/=\\s]+$/.test(c.substring(0, 100))) return '<em style="color:#64748b">[Mídia]</em>';
+  if (c.startsWith('/9j/') || c.startsWith('data:image')) return '<em style="color:#64748b">[Mídia]</em>';
+  if (c.startsWith('__AUDIO__')) return '<audio controls style="max-width:240px;height:36px"><source src="/media/' + c.replace('__AUDIO__','') + '" type="audio/ogg">Áudio</audio>';
+  if (c.startsWith('__IMAGE__')) { const f=c.replace('__IMAGE__',''); return '<img src="/media/'+f+'" style="max-width:240px;border-radius:8px" alt="Imagem"/>'; }
+  if (c.startsWith('__VIDEO__')) return '<video controls style="max-width:280px;border-radius:8px"><source src="/media/'+c.replace('__VIDEO__','')+'" type="video/mp4">Vídeo</video>';
+  if (c.startsWith('__FILE__')) return '<a href="/media/'+c.replace('__FILE__','')+'" target="_blank" style="color:#25d366">📎 Baixar arquivo</a>';
+  return escHtml(c);
+}
+
+async function reloadChats() {
+  const btn = document.getElementById('reloadBtn');
+  btn.textContent = '⏳ Recarregando...';
+  btn.disabled = true;
+  try {
+    await fetch('/api/reload-chats/${activeInst._id}', {method:'POST'});
+    setTimeout(() => window.location.reload(), 5000);
+  } catch(e) { btn.textContent = '❌ Erro'; }
+}
 
 async function send() {
   const inp = document.getElementById('inp');
@@ -681,12 +905,187 @@ async function send() {
   inp.value = '';
   const r = await fetch('/messages/send', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({convId:'${activeConv?activeConv._id:''}',content:text})});
   if(r.ok) {
+    const data = await r.json();
+    const tick = data.sentViaWhatsApp ? ' ✓✓' : ' ⚠';
     const d = document.createElement('div');
     d.style.cssText = 'display:flex;flex-direction:column;align-items:flex-end';
-    d.innerHTML = \`<div class="msg ma">\${text}<div class="msg-t">\${new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}</div></div>\`;
+    d.innerHTML = '<div class="msg ma">' + escHtml(text) + '<div class="msg-t">' + new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}) + tick + '</div></div>';
     msgs.appendChild(d);
     msgs.scrollTop = msgs.scrollHeight;
+    lastMsgTime = new Date().toISOString();
+    if(!data.sentViaWhatsApp) alert('⚠ Mensagem NAO enviada via WhatsApp! Veja o terminal.');
   }
+}
+
+// Poll for new messages every 3 seconds
+let lastMsgTime = '${msgs.length ? esc(msgs[msgs.length-1].createdAt) : new Date().toISOString()}';
+setInterval(async () => {
+  if (!msgs) return;
+  try {
+    const r = await fetch('/api/messages/${activeConv?activeConv._id:''}?after=' + encodeURIComponent(lastMsgTime));
+    const newMsgs = await r.json();
+    for (const m of newMsgs) {
+      if (m.sender === 'agent') continue; // skip own messages already shown
+      const d = document.createElement('div');
+      d.style.cssText = 'display:flex;flex-direction:column;align-items:flex-start';
+      d.innerHTML = '<div class="msg mc">' + renderContent(m.content) + '<div class="msg-t">' + new Date(m.createdAt).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}) + '</div></div>';
+      msgs.appendChild(d);
+      lastMsgTime = m.createdAt;
+    }
+    if (newMsgs.length > 0) msgs.scrollTop = msgs.scrollHeight;
+  } catch(e) {}
+}, 3000);
+
+// Toggle contact details panel
+function toggleContactPanel() {
+  const app = document.querySelector('.chat-app');
+  const panel = document.getElementById('contactPanel');
+  if (!app || !panel) return;
+  app.classList.toggle('panel-open');
+  if (app.classList.contains('panel-open') && !panel.dataset.loaded) {
+    loadContactInfo();
+    panel.dataset.loaded = '1';
+  }
+}
+
+// Load full contact info into the panel
+async function loadContactInfo() {
+  try {
+    const r = await fetch('/api/contact-info/${activeInst._id}/${activeConv ? esc(activeConv.contactPhone) : ''}');
+    const info = await r.json();
+
+    // Avatar in panel
+    const cpAv = document.getElementById('cp-avatar');
+    if (info.profilePic && cpAv) {
+      cpAv.style.backgroundImage = 'url(' + info.profilePic + ')';
+      cpAv.textContent = '';
+    }
+
+    // Name
+    const cpName = document.getElementById('cp-name');
+    if (info.name && cpName) cpName.textContent = info.name;
+    if (info.pushname && info.pushname !== info.name) {
+      const cpStatus = document.getElementById('cp-status');
+      if (cpStatus) cpStatus.textContent = '~' + info.pushname;
+    } else {
+      const cpStatus = document.getElementById('cp-status');
+      if (cpStatus) cpStatus.textContent = '';
+    }
+
+    // About
+    if (info.about) {
+      const aboutSection = document.getElementById('cp-about-section');
+      const aboutEl = document.getElementById('cp-about');
+      if (aboutSection) aboutSection.style.display = 'block';
+      if (aboutEl) aboutEl.textContent = typeof info.about === 'object' ? (info.about.status || JSON.stringify(info.about)) : info.about;
+    }
+
+    // Business badge
+    if (info.isBusiness || info.isEnterprise) {
+      const bSection = document.getElementById('cp-business-section');
+      const bBadges = document.getElementById('cp-business-badges');
+      if (bSection) bSection.style.display = 'block';
+      if (bBadges) {
+        let html = '';
+        if (info.isBusiness) html += '<div class="cp-badge business">💼 Conta Business</div>';
+        if (info.isEnterprise) html += '<div class="cp-badge business">🏢 Empresa</div>';
+        bBadges.innerHTML = html;
+      }
+    }
+
+    // Also set the chat header avatar + sidebar avatars
+    if (info.profilePic) {
+      const chatAv = document.getElementById('chat-avatar');
+      if (chatAv) {
+        chatAv.style.backgroundImage = 'url(' + info.profilePic + ')';
+        chatAv.style.backgroundSize = 'cover';
+        chatAv.style.backgroundPosition = 'center';
+        chatAv.textContent = '';
+      }
+    }
+  } catch(e) { console.warn('Failed to load contact info:', e); }
+}
+
+// Load chat header avatar
+(async () => {
+  try {
+    const r = await fetch('/api/profile-pic/${activeInst._id}/${activeConv ? esc(activeConv.contactPhone) : ''}');
+    const data = await r.json();
+    const el = document.getElementById('chat-avatar');
+    if (data.url && el) {
+      el.style.backgroundImage = 'url(' + data.url + ')';
+      el.style.backgroundSize = 'cover';
+      el.style.backgroundPosition = 'center';
+      el.textContent = '';
+    }
+  } catch(e) {}
+})();
+
+// Load profile pictures for contact list (batch with small delays to avoid overloading)
+const avatarEls = document.querySelectorAll('.av[data-phone]');
+let avIdx = 0;
+async function loadNextAvatar() {
+  if (avIdx >= avatarEls.length) return;
+  const el = avatarEls[avIdx++];
+  const phone = el.dataset.phone;
+  if (!phone) { loadNextAvatar(); return; }
+  try {
+    const r = await fetch('/api/profile-pic/${activeInst._id}/' + phone);
+    const data = await r.json();
+    if (data.url) {
+      el.style.backgroundImage = 'url(' + data.url + ')';
+      el.style.backgroundSize = 'cover';
+      el.style.backgroundPosition = 'center';
+      el.textContent = '';
+    }
+  } catch(e) {}
+  setTimeout(loadNextAvatar, 300);
+}
+loadNextAvatar();
+
+// ─── DEBUG LOG PANEL ───────────────────────────────────────────────────────
+let dbgOpen = false;
+let dbgOffset = 0;
+const dbgToggle = document.getElementById('debugToggle');
+const dbgPanel = document.getElementById('debugPanel');
+const dbgBody = document.getElementById('debugBody');
+
+if (dbgToggle) dbgToggle.onclick = () => {
+  dbgOpen = !dbgOpen;
+  dbgPanel.classList.toggle('open', dbgOpen);
+  if (dbgOpen) fetchLogs();
+};
+
+async function fetchLogs() {
+  try {
+    const r = await fetch('/api/logs?after=' + dbgOffset);
+    const data = await r.json();
+    for (const l of data.logs) {
+      const d = document.createElement('div');
+      d.className = 'dlog ' + l.level;
+      d.innerHTML = '<span class="dts">' + l.ts + '</span>' + escHtml(l.text);
+      dbgBody.appendChild(d);
+    }
+    dbgOffset = data.total;
+    dbgBody.scrollTop = dbgBody.scrollHeight;
+  } catch(e) {}
+}
+
+// Poll logs every 2s when panel is open
+setInterval(() => { if (dbgOpen) fetchLogs(); }, 2000);
+
+function copyLogs() {
+  const lines = Array.from(dbgBody.querySelectorAll('.dlog')).map(d => d.textContent).join('\\n');
+  navigator.clipboard.writeText(lines).then(() => {
+    const btn = document.getElementById('copyLogsBtn');
+    btn.textContent = '✓ Copiado!';
+    setTimeout(() => btn.textContent = '📋 Copiar', 1500);
+  });
+}
+
+function clearLogsPanel() {
+  dbgBody.innerHTML = '';
+  dbgOffset = 0;
 }
 </script>
 `));
@@ -694,19 +1093,80 @@ async function send() {
 
 app.post('/messages/send', requireAuth, async (req, res) => {
   const { convId, content } = req.body;
-  if (!convId || !content) return res.status(400).json({ error: 'missing' });
+  console.log(`[ZapDesk] ═══════════════════════════════════════`);
+  console.log(`[ZapDesk] SEND REQUEST`);
+  console.log(`[ZapDesk]   convId: "${convId}"`);
+  console.log(`[ZapDesk]   content: "${content}"`);
+  console.log(`[ZapDesk]   userId: ${req.session.userId}`);
+  if (!convId || !content) {
+    console.error(`[ZapDesk]   ❌ BLOCKED — missing convId or content!`);
+    return res.status(400).json({ error: 'missing' });
+  }
   // Save to DB
   await dbInsert(db.messages, { _id: uuidv4(), convId, content, sender: 'agent', createdAt: new Date().toISOString() });
   await dbUpdate(db.conversations, { _id: convId }, { $set: { lastMessage: content, lastMessageTime: new Date().toISOString() } });
-  // Send via real WhatsApp if possible
+  // Send via real WhatsApp
   const conv = await dbFindOne(db.conversations, { _id: convId });
+  console.log(`[ZapDesk]   conv found: ${conv ? 'YES' : 'NO'}`);
+  if (conv) {
+    console.log(`[ZapDesk]   conv.instanceId: "${conv.instanceId}"`);
+    console.log(`[ZapDesk]   conv.contactPhone: "${conv.contactPhone}"`);
+  }
+  let sentViaWhatsApp = false;
   if (conv) {
     const inst = await dbFindOne(db.instances, { _id: conv.instanceId });
+    console.log(`[ZapDesk]   instance found: ${inst ? 'YES' : 'NO'}`);
+    if (inst) console.log(`[ZapDesk]   inst._id: "${inst._id}" | inst.status: "${inst.status}"`);
     if (inst && inst.status === 'connected') {
-      wpp.sendMessage(inst._id, conv.contactPhone, content).catch(e => console.error('[WPP] send error:', e.message));
+      try {
+        console.log(`[ZapDesk]   >>> Calling wpp.sendMessage("${inst._id}", "${conv.contactPhone}", "${content.substring(0,50)}")...`);
+        sentViaWhatsApp = await wpp.sendMessage(inst._id, conv.contactPhone, content);
+        console.log(`[ZapDesk]   <<< wpp.sendMessage returned: ${sentViaWhatsApp}`);
+      } catch (e) {
+        console.error(`[ZapDesk]   ❌ WhatsApp send EXCEPTION:`, e.message);
+        console.error(`[ZapDesk]   Stack:`, e.stack);
+      }
+    } else {
+      console.warn(`[ZapDesk]   ❌ Cannot send — instance status: "${inst ? inst.status : 'INSTANCE NOT FOUND IN DB'}"`);
     }
+  } else {
+    console.error(`[ZapDesk]   ❌ Conversation NOT FOUND for convId: "${convId}"`);
   }
-  res.json({ success: true });
+  console.log(`[ZapDesk] ═══ RESULT: sentViaWhatsApp=${sentViaWhatsApp} ═══`);
+  res.json({ success: true, sentViaWhatsApp });
+});
+
+// Debug endpoint — check session state for troubleshooting
+app.get('/api/debug-session/:id', requireAuth, async (req, res) => {
+  const inst = await dbFindOne(db.instances, { _id: req.params.id, userId: req.session.userId });
+  if (!inst) return res.status(404).json({ error: 'not found' });
+  const debug = await wpp.getSessionDebug(inst._id);
+  res.json({ instance: { id: inst._id, name: inst.name, status: inst.status }, session: debug });
+});
+
+// Clean corrupted base64 messages from DB
+app.post('/api/clean-db', requireAuth, async (req, res) => {
+  try {
+    const allMsgs = await dbFind(db.messages, {});
+    let cleaned = 0;
+    for (const m of allMsgs) {
+      if (m.content && m.content.length > 200 && (/^[A-Za-z0-9+\/=\s]+$/.test(m.content.substring(0, 100)) || m.content.startsWith('/9j/') || m.content.startsWith('data:image'))) {
+        await dbUpdate(db.messages, { _id: m._id }, { $set: { content: '[Mídia não disponível]' } });
+        cleaned++;
+      }
+    }
+    console.log(`[ZapDesk] Cleaned ${cleaned} corrupted messages from DB`);
+    res.json({ success: true, cleaned });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Server logs endpoint for debug panel
+app.get('/api/logs', requireAuth, (req, res) => {
+  const after = parseInt(req.query.after) || 0;
+  const logs = serverLogs.slice(after);
+  res.json({ logs, total: serverLogs.length });
 });
 
 // ─── SIMPLE SECONDARY PAGES ───────────────────────────────────────────────────
@@ -738,7 +1198,7 @@ app.get('/settings', requireAuth, async (req, res) => {
   `));
 });
 
-// ─── WPP CALLBACKS (real WhatsApp events) ─────────────────────────────────────
+// ─── WPP CALLBACKS (real WhatsApp events) ��───────────────────��────────────────
 wpp.setCallbacks({
   onQr: (instanceId, base64Qr) => {
     qrCodes[instanceId] = base64Qr;
@@ -754,14 +1214,72 @@ wpp.setCallbacks({
     console.log(`[ZapDesk] Instance ${instanceId} disconnected`);
   },
   onMessage: async (instanceId, msg) => {
-    const phoneClean = msg.from.split('@')[0];
+    let phoneClean = msg.from.split('@')[0];
+    const fromSuffix = msg.from.split('@')[1] || '';
+
+    // Skip group messages, status broadcasts, newsletters, communities
+    if (fromSuffix === 'g.us' || fromSuffix === 'broadcast' || fromSuffix === 'newsletter' || phoneClean.includes('-') || phoneClean === 'status') {
+      return;
+    }
+
+    // Resolve LID to real phone number for real-time messages
+    if (!msg.isHistory) {
+      const isLikelyLID = /^\d+$/.test(phoneClean) && phoneClean.length > 13;
+      const isLidSuffix = fromSuffix === 'lid';
+      if (isLikelyLID || isLidSuffix) {
+        // Method 1: Check cached LID→phone map (instant, no browser call)
+        const cached = wpp.lidToPhone.get(phoneClean) || wpp.lidToPhone.get(msg.from);
+        if (cached) {
+          console.log(`[ZapDesk] LID "${phoneClean}" → "${cached}" (from cache)`);
+          phoneClean = cached;
+        } else {
+          // Method 2: Browser-based resolution
+          const session = wpp.getSession(instanceId);
+          if (session) {
+            try {
+              const resolved = await session.page.evaluate(async (lidNum) => {
+                try {
+                  const exists = await WPP.contact.queryExists(lidNum + '@c.us');
+                  if (exists?.wid?.user && /^\d{10,13}$/.test(exists.wid.user)) return exists.wid.user;
+                } catch {}
+                try {
+                  const exists = await WPP.contact.queryExists(lidNum + '@lid');
+                  if (exists?.wid?.user && /^\d{10,13}$/.test(exists.wid.user)) return exists.wid.user;
+                } catch {}
+                try {
+                  const contact = await WPP.contact.get(lidNum + '@lid');
+                  if (contact?.id?.user && /^\d{10,13}$/.test(contact.id.user)) return contact.id.user;
+                } catch {}
+                return null;
+              }, phoneClean);
+              if (resolved) {
+                console.log(`[ZapDesk] Resolved incoming LID "${phoneClean}" → "${resolved}"`);
+                wpp.lidToPhone.set(phoneClean, resolved);
+                phoneClean = resolved;
+              } else {
+                console.warn(`[ZapDesk] Could not resolve LID "${phoneClean}", skipping`);
+                return;
+              }
+            } catch (e) {
+              console.warn(`[ZapDesk] LID resolve error: ${e.message}`);
+              return;
+            }
+          }
+        }
+      }
+    }
 
     // Find or create conversation
     let conv = await dbFindOne(db.conversations, { instanceId, contactPhone: phoneClean });
     if (!conv) {
-      const lastTime = msg.isHistory && msg.historyMessages?.length
-        ? new Date((msg.historyMessages[msg.historyMessages.length - 1].t || Date.now() / 1000) * 1000).toISOString()
-        : new Date().toISOString();
+      let lastTime = new Date().toISOString();
+      if (msg.isHistory) {
+        if (msg.chatTimestamp) {
+          lastTime = new Date(msg.chatTimestamp * 1000).toISOString();
+        } else if (msg.historyMessages?.length) {
+          lastTime = new Date((msg.historyMessages[msg.historyMessages.length - 1].t || Date.now() / 1000) * 1000).toISOString();
+        }
+      }
       conv = await dbInsert(db.conversations, {
         _id: uuidv4(),
         instanceId,
@@ -786,25 +1304,46 @@ wpp.setCallbacks({
       if (existingCount === 0) {
         console.log(`[ZapDesk] Importing ${msg.historyMessages.length} history msgs for ${phoneClean}`);
         for (const hm of msg.historyMessages) {
+          let content = hm.body;
+          if (hm.mediaFile) {
+            const ext = hm.mediaFile.split('.').pop();
+            if (['ogg', 'mp3', 'wav'].includes(ext)) content = `__AUDIO__${hm.mediaFile}`;
+            else if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) content = `__IMAGE__${hm.mediaFile}`;
+            else if (['mp4'].includes(ext)) content = `__VIDEO__${hm.mediaFile}`;
+            else content = `__FILE__${hm.mediaFile}`;
+          }
           await dbInsert(db.messages, {
             _id: uuidv4(),
             convId: conv._id,
-            content: hm.body,
+            content,
             sender: hm.fromMe ? 'agent' : 'contact',
             createdAt: hm.t ? new Date(hm.t * 1000).toISOString() : new Date().toISOString(),
           });
         }
       }
     } else if (!msg.isHistory) {
-      // Real-time new message
+      // Real-time new message — include media reference if available
+      let content = msg.body;
+      if (msg.mediaFile) {
+        const ext = msg.mediaFile.split('.').pop();
+        if (['ogg', 'mp3', 'wav'].includes(ext)) {
+          content = `__AUDIO__${msg.mediaFile}`;
+        } else if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) {
+          content = `__IMAGE__${msg.mediaFile}`;
+        } else if (['mp4'].includes(ext)) {
+          content = `__VIDEO__${msg.mediaFile}`;
+        } else {
+          content = `__FILE__${msg.mediaFile}`;
+        }
+      }
       await dbInsert(db.messages, {
         _id: uuidv4(),
         convId: conv._id,
-        content: msg.body,
+        content,
         sender: 'contact',
         createdAt: new Date().toISOString(),
       });
-      console.log(`[ZapDesk] New message from ${phoneClean}: ${msg.body}`);
+      console.log(`[ZapDesk] New message from ${phoneClean}: ${content}`);
     }
   }
 });
