@@ -1,0 +1,6 @@
+node_modules/
+sessions/
+data/*.db
+.DS_Store
+package-lock.json
+*.log
